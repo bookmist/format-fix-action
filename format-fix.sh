@@ -1,68 +1,98 @@
-#!/bin/bash -xe
+#!/bin/bash -x
+set -euo pipefail
 
-# Optional inputs (environment variables):
-#   COMPARE_REPO_URL - full git URL to fetch the compare branch from (optional)
-#   COMPARE_REMOTE   - remote name to fetch the compare branch from (default: origin)
-#   COMPARE_BRANCH   - branch name to compare against (default: master)
-#   PUSH_REMOTE      - remote name to push formatting commits to (default: origin)
-#   PUSH_BRANCH      - branch name to push to (overrides GITHUB_HEAD_REF/current branch)
+# Determine repository directory (target vs current)
+REPO_DIR="${GITHUB_WORKSPACE:-$(pwd)}"
+if [ -n "${TARGET_REPO:-}" ] && [ "${TARGET_REPO}" != "${GITHUB_REPOSITORY:-}" ]; then
+  REPO_DIR="${GITHUB_WORKSPACE:-$(pwd)}/target"
+fi
 
-# Determine compare remote/branch and fetch it
-# Defaults set to upstream repo and branch per user request
-COMPARE_REPO_URL="${COMPARE_REPO_URL:-https://github.com/bookmist/Vita3K.git}"
-COMPARE_REMOTE="${COMPARE_REMOTE:-origin}"
-COMPARE_BRANCH="${COMPARE_BRANCH:-upstream_master}"
-PUSH_REMOTE="${PUSH_REMOTE:-origin}"
+if [ -z "${TARGET_BRANCH:-}" ]; then
+  echo "ERROR: TARGET_BRANCH must be set (e.g., via workflow input TARGET_BRANCH)"; exit 1
+fi
+TARGET_BRANCH="${TARGET_BRANCH}"
+FILE_GLOBS="vita3k/**.cpp vita3k/**.h tools/**.cpp tools/**.h"
+PATCH_PATH="${GITHUB_WORKSPACE:-.}/clang-format-changes.patch"
 
-if [ -n "$COMPARE_REPO_URL" ]; then
-  TEMP_REMOTE="format-target"
-  if git remote | grep -q "^${TEMP_REMOTE}$"; then
-    git remote remove "$TEMP_REMOTE"
+cd "$REPO_DIR"
+
+# Make sure we have history
+git fetch --all --tags || true
+
+# Add vita3k remote and fetch master
+git remote remove vita3k 2>/dev/null || true
+git remote add vita3k https://github.com/Vita3K/Vita3K.git || true
+git fetch vita3k master --depth=1 || git fetch vita3k master
+
+# Ensure target branch exists locally
+git fetch origin "$TARGET_BRANCH" || true
+if git show-ref --verify --quiet "refs/heads/$TARGET_BRANCH"; then
+  git checkout "$TARGET_BRANCH"
+else
+  if git ls-remote --exit-code --heads origin "$TARGET_BRANCH" >/dev/null 2>&1; then
+    git checkout -b "$TARGET_BRANCH" "origin/$TARGET_BRANCH"
+  else
+    git checkout --orphan "$TARGET_BRANCH"
+    git rm -rf . || true
   fi
-  git remote add "$TEMP_REMOTE" "$COMPARE_REPO_URL"
-  git fetch "$TEMP_REMOTE" "$COMPARE_BRANCH" --prune
-  BASE="$TEMP_REMOTE/$COMPARE_BRANCH"
-else
-  git fetch "$COMPARE_REMOTE" "$COMPARE_BRANCH" --prune
-  BASE="$COMPARE_REMOTE/$COMPARE_BRANCH"
 fi
 
-# Determine push branch for formatting commits
-if [ -n "$PUSH_BRANCH" ]; then
-  PUSH_BRANCH_FINAL="$PUSH_BRANCH"
-elif [ -n "$GITHUB_HEAD_REF" ]; then
-  PUSH_BRANCH_FINAL="$GITHUB_HEAD_REF"
-else
-  PUSH_BRANCH_FINAL="$(git rev-parse --abbrev-ref HEAD)"
-fi
+# Prepare globs
+read -r -a GLOBS <<< "$FILE_GLOBS"
 
-# Get changed files
-files=$(git diff --diff-filter=AM --name-only "$BASE" -- 'vita3k/**.cpp' 'vita3k/**.h' 'tools/**.cpp' 'tools/**.h' || true)
+# Build and run diff command to find files differing from Vita3K/master
+diff_cmd=(git diff --diff-filter=AM --name-only vita3k/master "$TARGET_BRANCH" --)
+for g in "${GLOBS[@]}"; do diff_cmd+=("$g"); done
+
+files=$("${diff_cmd[@]}" || true)
 
 if [ -z "$files" ]; then
-  echo "No C/C++ files changed; nothing to format."
+  echo "No files to format (no differences with Vita3K/master matching globs)."
   exit 0
 fi
 
-# Apply clang-format
-for f in $files; do
-    if [ -f "$f" ]; then
-        clang-format -i "$f"
-    fi
-done
+echo "Files to format:"
+echo "$files"
 
-# Commit if changes exist
-if ! git diff --exit-code; then
-    git config user.name "GitHub Actions"
-    git config user.email "actions@github.com"
-    echo "$files" | xargs git add --
-    git commit -m "Apply automated clang-format fixes"
-    git push "$PUSH_REMOTE" "$PUSH_BRANCH_FINAL"
+# Run clang-format on each existing file
+formatted_any=0
+while IFS= read -r f; do
+  if [ -f "$f" ]; then
+    clang-format -i "$f"
+    formatted_any=1
+  else
+    echo "Warning: file '$f' not found in target repo workspace, skipping."
+  fi
+done <<< "$files"
 
-    # Cleanup temporary remote if one was added
-    if [ -n "$TEMP_REMOTE" ]; then
-        git remote remove "$TEMP_REMOTE"
-    fi
+if [ "$formatted_any" -eq 0 ]; then
+  echo "No files were formatted (existing files not found or clang-format made no changes)."
+  exit 0
+fi
+
+# If there are changes, create patch and attempt commit/push
+if ! git diff --exit-code >/dev/null; then
+  echo "$files" | xargs -r git add --
+
+  # create patch before commit
+  git diff --no-prefix > "$PATCH_PATH" || true
+
+  git config user.name "${COMMIT_NAME:-GitHub Actions}"
+  git config user.email "${COMMIT_EMAIL:-actions@github.com}"
+
+  git commit -m "Apply automated clang-format fixes" || true
+
+  # Attempt push; on failure leave patch for artifact upload
+  set +e
+  if git push origin "HEAD:$TARGET_BRANCH"; then
+    echo "Successfully pushed formatted changes to $TARGET_BRANCH in target repo."
+    if [ -f "$PATCH_PATH" ]; then rm -f "$PATCH_PATH"; fi
+    exit 0
+  else
+    echo "Push failed (permissions or branch protection). Patch saved to $PATCH_PATH for manual application."
+    exit 0
+  fi
 else
-    echo "No formatting changes necessary."
+  echo "clang-format produced no changes."
+  exit 0
 fi

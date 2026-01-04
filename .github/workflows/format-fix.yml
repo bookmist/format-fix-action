@@ -1,30 +1,72 @@
-name: Format Fix
+name: fix format
 
 on:
-  pull_request:
-
-permissions:
-  contents: write
+  push:
+  workflow_dispatch:
+    inputs:
+      target_repo:
+        description: 'Target repository (owner/repo). Default: bookmist/Vita3K'
+        required: true
+        default: 'bookmist/Vita3K'
+      target_branch:
+        description: 'Target branch in target repo (required)'
+        required: true 
 
 jobs:
-  format:
+  format-fix:
     runs-on: ubuntu-latest
+    env:
+      TARGET_REPO: ${{ github.event.inputs.target_repo || 'bookmist/Vita3K' }}
+      TARGET_BRANCH: ${{ github.event.inputs.target_branch || '' }}
+      TARGET_REPO_PAT: ${{ secrets.TARGET_REPO_PAT }}
     steps:
-      - name: Checkout
-        uses: actions/checkout@v4
+      - name: Checkout current repo
+        uses: actions/checkout@v6
         with:
           fetch-depth: 0
 
-      - name: Make script executable
-        run: chmod +x ./format-fix.sh
-
-      - name: Run format-fix script (inlined from action.yml)
-        shell: bash
-        env:
-          COMPARE_REPO_URL: "https://github.com/bookmist/Vita3K.git"
-          COMPARE_REMOTE: "origin"
-          COMPARE_BRANCH: "upstream_master"
-          PUSH_REMOTE: "origin"
-          # To override the push branch, set PUSH_BRANCH here or add a step that sets it dynamically
+      - name: Validate inputs
         run: |
-          ./format-fix.sh
+          if [ -z "${TARGET_REPO}" ]; then
+            echo "ERROR: TARGET_REPO is required (set via workflow_dispatch or inputs)."; exit 1
+          fi
+          if [ -z "${TARGET_BRANCH}" ]; then
+            echo "ERROR: TARGET_BRANCH is required (set via workflow_dispatch inputs)."; exit 1
+          fi
+
+      - name: Install clang-format
+        run: sudo apt-get update && sudo apt-get install -y clang-format
+
+      - name: Checkout target repo (if different)
+        if: env.TARGET_REPO != '' && env.TARGET_REPO != github.repository
+        uses: actions/checkout@v6
+        with:
+          repository: ${{ env.TARGET_REPO }}
+          token: ${{ secrets.TARGET_REPO_PAT }}
+          path: target
+          fetch-depth: 0
+
+      - name: Fetch Vita3K master
+        run: |
+          git clone --depth 1 https://github.com/Vita3K/Vita3K upstream || (cd upstream && git fetch --depth 1 origin master)
+          cd upstream && git checkout master || true
+
+      - name: Run format fix
+        id: format
+        run: |
+          .github/format-fix.sh
+          if [ -f clang-format-changes.patch ]; then echo "patch=true" >> $GITHUB_OUTPUT; else echo "patch=false" >> $GITHUB_OUTPUT; fi
+        env:
+          TARGET_REPO: ${{ env.TARGET_REPO }}
+          TARGET_BRANCH: ${{ env.TARGET_BRANCH }}
+          TARGET_REPO_PAT: ${{ secrets.TARGET_REPO_PAT }}
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          GITHUB_REPOSITORY: ${{ github.repository }}
+
+      - name: Upload patch artifact
+        if: steps.format.outputs.patch == 'true'
+        uses: actions/upload-artifact@v4
+        with:
+          name: clang-format-changes
+          path: clang-format-changes.patch
+
