@@ -1,0 +1,30 @@
+name: Format Fix
+
+on:
+  pull_request:
+
+permissions:
+  contents: write
+
+jobs:
+  format:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+
+      - name: Make script executable
+        run: chmod +x ./format-fix.sh
+
+      - name: Run format-fix script (inlined from action.yml)
+        shell: bash
+        env:
+          COMPARE_REPO_URL: "https://github.com/bookmist/Vita3K.git"
+          COMPARE_REMOTE: "origin"
+          COMPARE_BRANCH: "upstream_master"
+          PUSH_REMOTE: "origin"
+          # To override the push branch, set PUSH_BRANCH here or add a step that sets it dynamically
+        run: |
+          ./format-fix.sh
